@@ -1,17 +1,20 @@
 // src/data/events.ts
 // 参加イベントを KV から読む(静的化)。ソースは connpass と fortee.jp の2系統。
 // KV への書き込みは scheduled ハンドラ経由 (Cron Triggers)。
-// 取り込み元は各サービスの公開ユーザーページ HTML スクレイピング。
+// connpass は API v2 (APIキー必須)、fortee は公開ユーザーページ HTML スクレイピング。
+// connpass のユーザーページは AWS WAF の JS チャレンジを返すようになり、
+// 利用規約でも API 以外でのスクレイピングが禁止されているので API を使う。
 //
 // なぜ KV (repos.ts / writing.ts は Cache API なのに):
-//   HTML スクレイピングは RSS/Atom より重く、 every-edge で取りに行くと
-//   先方への負荷も応答時間も悪化する。一箇所(scheduled)で取って
+//   connpass API はキー単位のレート制限があり(フリープランで 100 リクエスト/日)、
+//   HTML スクレイピングは RSS/Atom より重い。every-edge で取りに行くと
+//   制限にも先方への負荷にも響く。一箇所(scheduled)で取って
 //   グローバルな KV に置けば、各エッジは KV を読むだけで済む。
 //   軽量な RSS/Atom (writing.ts) や API ピンポイント取得 (repos.ts) は
 //   per-edge Cache API で十分なので使い分けている。
 //
-// 2系統を別 KV キーで持つ理由: パーサも upstream の障害特性も独立。
-// 片方のスクレイプが壊れても、もう片方はそのまま生かしたい。
+// 2系統を別 KV キーで持つ理由: 取得方法も upstream の障害特性も独立。
+// 片方の取得が壊れても、もう片方はそのまま生かしたい。
 
 import { decodeEntities, toDateStr } from '../lib/feed'
 
@@ -27,28 +30,31 @@ export type EventItem = {
 const CONNPASS_KEY = 'events:connpass:v1'
 const FORTEE_KEY = 'events:fortee:v1'
 const LIMIT = 10
-const CONNPASS_PAGE = 'https://connpass.com/user/mizzy/'
+const CONNPASS_NICKNAME = 'mizzy'
+const CONNPASS_PAGE = `https://connpass.com/user/${CONNPASS_NICKNAME}/`
+const CONNPASS_API = 'https://connpass.com/api/v2/events/'
+const USER_AGENT = 'Mozilla/5.0 (compatible; gosu.ke/1.0; +https://gosu.ke)'
 const FORTEE_PAGE = 'https://fortee.jp/u/mizzy'
 const FORTEE_ORIGIN = 'https://fortee.jp'
 // fortee はプロポーザルを出しただけ(不採択・不参加)のイベントもユーザーページに並ぶが、
 // HTML 上で参加有無を判別できない(チケットは外部販売のこともある)ので手で除外する。
 const FORTEE_SKIP = new Set(['/dai-kichijojipm-2026'])
 
-const parseConnpass = (html: string): EventItem[] => {
-  const items: EventItem[] = []
-  const blockRe = /<div class="event_list vevent">[\s\S]*?<\/div>\s*<\/div>\s*<\/div>/g
-  for (const block of html.match(blockRe) ?? []) {
-    // 自分がキャンセルした回 (label_status_tag cancel) と開催中止の回 (中止) は除外
-    if (/label_status_tag cancel|label_status_event[^"]*">中止</.test(block)) continue
-    const dt = block.match(/<span class="dtstart">[\s\S]*?title="([^"]+)"/)?.[1]
-    const linkMatch = block.match(/<a class="url summary"\s+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/)
-    if (!dt || !linkMatch) continue
-    const url = decodeEntities(linkMatch[1])
-    const stripped = linkMatch[2].replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim()
-    const title = decodeEntities(stripped)
-    items.push({ title, url, date: toDateStr(dt), source: 'connpass' })
-  }
-  return items
+// connpass API v2 のイベント(使う項目だけ)。
+type ConnpassEvent = {
+  title: string
+  url: string
+  started_at: string  // ISO 8601 (+09:00)
+  open_status: string // preopen | open | close | cancelled
+}
+
+// 開催中止の回は除外。自分がキャンセルした回は nickname 検索に出てこない。
+const parseConnpass = (json: unknown): EventItem[] => {
+  const events = (json as { events?: ConnpassEvent[] })?.events
+  if (!Array.isArray(events)) return []
+  return events
+    .filter((e) => e.open_status !== 'cancelled')
+    .map((e) => ({ title: e.title, url: e.url, date: toDateStr(e.started_at), source: 'connpass' as const }))
 }
 
 // fortee の period は "2026/07/24 〜 07/25" (start のみ年月日, end は月日) や
@@ -97,28 +103,40 @@ export const getEvents = async (kv?: KVNamespace): Promise<EventItem[]> => {
 }
 
 // scheduled ハンドラから呼び出す書き込み専用関数。
+// 取得やパースに失敗したら KV は前回の値のまま残すが、黙って古いデータを出し続けないよう
+// 例外にして Workers のログに残す(connpass が WAF チャレンジを返した時はこれが無くて気付けなかった)。
 const ingestSource = async (
   kv: KVNamespace,
-  url: string,
   key: string,
-  parse: (html: string) => EventItem[],
+  req: Request,
+  parse: (res: Response) => Promise<EventItem[]>,
 ): Promise<void> => {
-  const res = await fetch(url, {
-    headers: {
-      'User-Agent': 'Mozilla/5.0 (compatible; gosu.ke/1.0; +https://gosu.ke)',
-      Accept: 'text/html',
-    },
-  })
-  if (!res.ok) return
-  const html = await res.text()
-  const items = parse(html).slice(0, LIMIT)
-  if (!items.length) return
+  const res = await fetch(req)
+  if (res.status !== 200) throw new Error(`${key}: ${req.url} returned HTTP ${res.status}`)
+  const items = (await parse(res)).slice(0, LIMIT)
+  if (!items.length) throw new Error(`${key}: no events parsed from ${req.url}`)
   await kv.put(key, JSON.stringify(items))
 }
 
-export const ingestEvents = async (kv: KVNamespace): Promise<void> => {
-  await Promise.all([
-    ingestSource(kv, CONNPASS_PAGE, CONNPASS_KEY, parseConnpass),
-    ingestSource(kv, FORTEE_PAGE, FORTEE_KEY, parseFortee),
+export const ingestEvents = async (kv: KVNamespace, connpassApiKey: string): Promise<void> => {
+  const results = await Promise.allSettled([
+    // 中止回を除いても LIMIT 件残るよう多めに取る(1 リクエストなのでレート制限には影響しない)
+    ingestSource(
+      kv,
+      CONNPASS_KEY,
+      new Request(`${CONNPASS_API}?nickname=${CONNPASS_NICKNAME}&order=2&count=${LIMIT * 2}`, {
+        // User-Agent が無いと connpass 手前の WAF で 403 になる
+        headers: { 'User-Agent': USER_AGENT, 'X-API-Key': connpassApiKey, Accept: 'application/json' },
+      }),
+      async (res) => parseConnpass(await res.json()),
+    ),
+    ingestSource(
+      kv,
+      FORTEE_KEY,
+      new Request(FORTEE_PAGE, { headers: { 'User-Agent': USER_AGENT, Accept: 'text/html' } }),
+      async (res) => parseFortee(await res.text()),
+    ),
   ])
+  const errors = results.flatMap((r) => (r.status === 'rejected' ? [String(r.reason)] : []))
+  if (errors.length) throw new Error(`ingestEvents failed: ${errors.join('; ')}`)
 }

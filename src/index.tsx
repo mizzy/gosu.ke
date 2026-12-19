@@ -19,6 +19,8 @@ import { getEvents, ingestEvents } from './data/events'
 
 type Bindings = {
   SITE_KV: KVNamespace
+  // connpass API v2 のキー。`wrangler secret put CONNPASS_API_KEY` で登録する(ローカルは .dev.vars)。
+  CONNPASS_API_KEY: string
 }
 
 const app = new Hono<{ Bindings: Bindings }>()
@@ -98,6 +100,6 @@ app.get('/career', (c) =>
 export default {
   fetch: app.fetch,
   scheduled: async (_event: ScheduledEvent, env: Bindings, ctx: ExecutionContext) => {
-    ctx.waitUntil(ingestEvents(env.SITE_KV))
+    ctx.waitUntil(ingestEvents(env.SITE_KV, env.CONNPASS_API_KEY))
   },
 }

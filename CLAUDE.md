@@ -28,10 +28,10 @@ Server-rendered profile site on Cloudflare Workers. Hono with `hono/jsx` provide
 |------|--------|-------------|---------|
 | `repos.ts` | GitHub REST (`/repos/{owner}/{repo}`) | Cache API | 24h on read miss |
 | `writing.ts` | mizzy.org Atom, hateblo RSS, Speaker Deck Atom | Cache API | 1h on read miss |
-| `events.ts` | connpass user-page HTML scrape | **KV** (`SITE_KV`, key `events:connpass:v1`) | hourly cron via `scheduled` |
+| `events.ts` | connpass API v2 (needs `CONNPASS_API_KEY` secret) + fortee.jp user-page HTML scrape | **KV** (`SITE_KV`, keys `events:connpass:v1` / `events:fortee:v1`) | hourly cron via `scheduled` |
 | `achievements.ts`, `career.ts`, `education.ts` | inline TS | n/a | hand-edited |
 
-Why the split: events live in KV because they are populated by `scheduled` (consistent across edge POPs); the others are cheap RSS/JSON pulls and tolerate per-edge cache. Cache-API helpers in `repos.ts`/`writing.ts` and the KV reader in `events.ts` all degrade silently to fallback rows on any error.
+Why the split: events live in KV because they are populated by `scheduled` (consistent across edge POPs); the others are cheap RSS/JSON pulls and tolerate per-edge cache. Cache-API helpers in `repos.ts`/`writing.ts` and the KV reader in `events.ts` all degrade silently to fallback rows on any error. The `events.ts` *ingest* side does not: a non-200 response or zero parsed rows throws (KV keeps the previous value), so a broken upstream shows up in Workers logs instead of silently serving stale events. connpass must be read through API v2 — its user page sits behind an AWS WAF JS challenge and its ToS forbids scraping.
 
 `src/lib/feed.ts` holds the shared `decodeEntities` (named + numeric character references) and `toDateStr` (formats in **`Asia/Tokyo`** — Workers run in UTC, so naive UTC formatting was off by a day for late-night JST timestamps).
 
