@@ -99,7 +99,10 @@ app.get('/career', (c) =>
 
 export default {
   fetch: app.fetch,
-  scheduled: async (_event: ScheduledEvent, env: Bindings, ctx: ExecutionContext) => {
+  scheduled: async (event: ScheduledEvent, env: Bindings, ctx: ExecutionContext) => {
+    // 失敗しても Cloudflare 側で再実行させない。connpass API の申請内容
+    // (1 時間に 1 リクエスト、エラー時は再試行しない) と合わせるため。
+    event.noRetry()
     ctx.waitUntil(ingestEvents(env.SITE_KV, env.CONNPASS_API_KEY))
   },
 }
