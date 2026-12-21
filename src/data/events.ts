@@ -90,27 +90,10 @@ const readKey = async (kv: KVNamespace, key: string): Promise<EventItem[]> => {
   return []
 }
 
-// 【暫定】connpass のユーザーページが AWS WAF のチャレンジを返し、スクレイパーが 0 件になって
-// KV が古いまま止まっているため、API キーが届くまで connpass 分は手で持つ。
-// KV の connpass キーは読まないので、壊れたスクレイパーが表示に影響することはない。
-// キーが届いて API v2 版 (PR #22) を有効にしたら、このブロックを消して readKey に戻す。
-const CONNPASS_MANUAL: EventItem[] = [
-  { date: '2027-02-13', title: 'SRE NEXT mini in Hiroshima 2027', url: 'https://sre-lounge.connpass.com/event/410624/', source: 'connpass' },
-  { date: '2027-02-06', title: 'Kanagawa.pm #1', url: 'https://kanagawapm.connpass.com/event/410635/', source: 'connpass' },
-  { date: '2027-01-30', title: '湘.なんか #8', url: 'https://shonanka.connpass.com/event/415679/', source: 'connpass' },
-  { date: '2027-01-08', title: 'BuriKaigi 2027', url: 'https://toyama-eng.connpass.com/event/411004/', source: 'connpass' },
-  { date: '2026-12-20', title: 'Hachioji.pm 2026忘年', url: 'https://hachiojipm.connpass.com/event/415536/', source: 'connpass' },
-  { date: '2026-12-12', title: '町田.pm 忘年会 2026', url: 'https://machidapm.connpass.com/event/410602/', source: 'connpass' },
-  { date: '2026-12-12', title: '町田.pm 忘年会 2026', url: 'https://connpass.com/event/410598/', source: 'connpass' },
-  { date: '2026-12-12', title: '町田.pm#10', url: 'https://machidapm.connpass.com/event/410596/', source: 'connpass' },
-  { date: '2026-12-10', title: '【招待制】ファインディ感謝祭2026 〜今年がんばっていること発表会〜', url: 'https://findy.connpass.com/event/412829/', source: 'connpass' },
-  { date: '2026-12-05', title: '湘.なんか #7', url: 'https://shonanka.connpass.com/event/408918/', source: 'connpass' },
-]
-
 export const getEvents = async (kv?: KVNamespace): Promise<EventItem[]> => {
   if (!kv) return fallback
   const [connpass, fortee] = await Promise.all([
-    CONNPASS_MANUAL, // 暫定: 本来は readKey(kv, CONNPASS_KEY)
+    readKey(kv, CONNPASS_KEY),
     readKey(kv, FORTEE_KEY),
   ])
   const merged = [...connpass, ...fortee]
