@@ -102,6 +102,23 @@ export const getEvents = async (kv?: KVNamespace): Promise<EventItem[]> => {
   return merged.length ? merged : fallback
 }
 
+// 200 以外の応答の中身をログ用の文字列にする。原因(先方の WAF・メンテナンス・アプリ)を
+// 後から見分けるため、応答のヘッダと本文の先頭を残す。リクエスト側のヘッダは出さない。
+// Cookie や認証に関わる応答ヘッダは落とし、本文に送ったヘッダの値(API キーなど)が
+// 映り込んでいても伏せる。
+const SENSITIVE_HEADER = /cookie|auth|token|key|session/i
+const BODY_LOG_CHARS = 500
+const describeResponse = async (req: Request, res: Response): Promise<string> => {
+  const headers = Object.fromEntries([...res.headers].filter(([name]) => !SENSITIVE_HEADER.test(name)))
+  // 切り詰める前に伏せる(キーが切れ目にかかって一部だけ残らないように)
+  let body = await res.text().catch(() => '')
+  for (const [, value] of req.headers) {
+    if (value.length >= 8) body = body.split(value).join('[redacted]')
+  }
+  body = body.replace(/\s+/g, ' ').slice(0, BODY_LOG_CHARS)
+  return `headers=${JSON.stringify(headers)} body=${JSON.stringify(body)}`
+}
+
 // scheduled ハンドラから呼び出す書き込み専用関数。
 // 取得やパースに失敗したら KV は前回の値のまま残すが、黙って古いデータを出し続けないよう
 // 例外にして Workers のログに残す(connpass が WAF チャレンジを返した時はこれが無くて気付けなかった)。
@@ -112,7 +129,7 @@ const ingestSource = async (
   parse: (res: Response) => Promise<EventItem[]>,
 ): Promise<void> => {
   const res = await fetch(req)
-  if (res.status !== 200) throw new Error(`${key}: ${req.url} returned HTTP ${res.status}`)
+  if (res.status !== 200) throw new Error(`${key}: ${req.url} returned HTTP ${res.status} ${await describeResponse(req, res)}`)
   const items = (await parse(res)).slice(0, LIMIT)
   if (!items.length) throw new Error(`${key}: no events parsed from ${req.url}`)
   await kv.put(key, JSON.stringify(items))
