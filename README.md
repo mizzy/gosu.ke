@@ -33,6 +33,8 @@ One-time setup:
 npx wrangler login
 npx wrangler kv namespace create SITE_KV
 # paste the returned id into wrangler.toml under [[kv_namespaces]] -> id
+npx wrangler secret put CONNPASS_API_KEY
+# connpass API v2 key (https://connpass.com/about/api/v2/); for local dev put CONNPASS_API_KEY=... in .dev.vars
 ```
 
 Deploy:
